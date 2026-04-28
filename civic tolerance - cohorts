@@ -1,0 +1,241 @@
+# ============================================================
+# PART 1 — Load packages and read data
+# ============================================================
+library(tidyverse)
+library(haven)
+
+gss <- read_dta("C:/Users/tkirm/Desktop/CAnD3_GSS data/gss7224_r3.dta")
+
+# ============================================================
+# PART 2 — Recode variables
+# ============================================================
+
+# Speak: 1=allow, 2=not allow
+for(v in c("spkath", "spkrac", "spkcom", "spkmil", "spkhomo")) {
+  gss[[paste0(v, "_r")]] <- ifelse(gss[[v]] == 1, 1,
+                                   ifelse(gss[[v]] == 2, 0, NA))
+}
+
+# Library: 1=remove, 2=not remove
+for(v in c("libath", "libmil", "librac", "libcom", "libhomo")) {
+  gss[[paste0(v, "_r")]] <- ifelse(gss[[v]] == 1, 0,
+                                   ifelse(gss[[v]] == 2, 1, NA))
+}
+
+# Teach colath/colrac/colmil/colhomo: 4=allowed, 5=not allowed
+for(v in c("colath", "colrac", "colmil", "colhomo")) {
+  gss[[paste0(v, "_r")]] <- ifelse(gss[[v]] == 4, 1,
+                                   ifelse(gss[[v]] == 5, 0, NA))
+}
+
+# Teach colcom only: 4=fired, 5=not fired
+gss$colcom_r <- ifelse(gss$colcom == 4, 0,
+                       ifelse(gss$colcom == 5, 1, NA))
+
+# Verify
+cat("colath:", mean(gss$colath_r, na.rm=TRUE), "\n")
+cat("colrac:", mean(gss$colrac_r, na.rm=TRUE), "\n")
+cat("colmil:", mean(gss$colmil_r, na.rm=TRUE), "\n")
+cat("colhomo:", mean(gss$colhomo_r, na.rm=TRUE), "\n")
+cat("colcom:", mean(gss$colcom_r, na.rm=TRUE), "\n")
+
+# Control variables
+gss$partygroup <- case_when(
+  gss$partyid %in% 0:2 ~ "Democrat",
+  gss$partyid == 3     ~ "Independent",
+  gss$partyid %in% 4:6 ~ "Republican",
+  gss$partyid == 7     ~ "Other"
+)
+
+gss$edgroup <- case_when(
+  gss$educ <= 11                       ~ "Less than HS",
+  gss$educ == 12                       ~ "High School",
+  gss$educ >= 13 & gss$educ <= 15     ~ "Some College",
+  gss$educ >= 16                       ~ "College+"
+)
+
+gss$sex_r     <- ifelse(gss$sex == 1, 0, ifelse(gss$sex == 2, 1, NA))
+gss$sex_label <- ifelse(gss$sex_r == 0, "Male", "Female")
+
+gss$cohortgroup <- case_when(
+  gss$cohort <= 1929                      ~ "Pre-1930",
+  gss$cohort >= 1930 & gss$cohort <= 1944 ~ "1930-1944",
+  gss$cohort >= 1945 & gss$cohort <= 1964 ~ "1945-1964",
+  gss$cohort >= 1965 & gss$cohort <= 1979 ~ "1965-1979",
+  gss$cohort >= 1980 & gss$cohort <= 1994 ~ "1980-1994",
+  gss$cohort >= 1995                      ~ "1995+"
+)
+
+gss$race_label <- case_when(
+  gss$race == 1 ~ "White",
+  gss$race == 2 ~ "Black",
+  gss$race == 3 ~ "Other"
+)
+
+gss$cohortgroup <- relevel(factor(gss$cohortgroup), ref = "1945-1964")
+gss$partygroup  <- relevel(factor(gss$partygroup),  ref = "Independent")
+gss$edgroup     <- relevel(factor(gss$edgroup),     ref = "High School")
+
+# ============================================================
+# PART 3 — get_predictions function
+# ============================================================
+get_predictions <- function(outcome, demographic, data) {
+  
+  cat("Running:", outcome, "by", demographic, "\n")
+  
+  formula <- as.formula(paste(outcome,
+                              "~ cohortgroup + partygroup + sex_r + edgroup +
+           factor(race) + factor(year)"))
+  
+  model_data <- data %>%
+    filter(!is.na(.data[[outcome]]),
+           !is.na(wtssps),
+           !is.na(cohortgroup),
+           !is.na(partygroup),
+           !is.na(sex_r),
+           !is.na(edgroup),
+           !is.na(race),
+           !is.na(year))
+  
+  model <- suppressWarnings(
+    glm(formula,
+        data    = model_data,
+        family  = binomial(link = "logit"),
+        weights = wtssps)
+  )
+  
+  model_data$pred <- predict(model,
+                             newdata = model_data,
+                             type    = "response")
+  
+  model_data %>%
+    filter(!is.na(.data[[demographic]])) %>%
+    group_by(year, dem_value = .data[[demographic]]) %>%
+    summarise(
+      estimate = mean(pred, na.rm = TRUE),
+      n        = n(),
+      .groups  = "drop"
+    ) %>%
+    mutate(
+      outcome     = outcome,
+      demographic = demographic
+    )
+}
+
+# ============================================================
+# PART 4 — Run cohort models only
+# ============================================================
+speak_vars <- c("spkath_r", "spkcom_r", "spkrac_r", "spkmil_r", "spkhomo_r")
+teach_vars <- c("colath_r", "colcom_r", "colrac_r", "colmil_r", "colhomo_r")
+lib_vars   <- c("libath_r", "libcom_r", "librac_r", "libmil_r", "libhomo_r")
+all_vars   <- c(speak_vars, teach_vars, lib_vars)
+
+results <- list()
+total   <- length(all_vars)
+count   <- 0
+
+for(v in all_vars) {
+  count <- count + 1
+  cat(count, "/", total, "—")
+  key <- paste(v, "cohortgroup", sep = "_")
+  results[[key]] <- get_predictions(v, "cohortgroup", gss)
+}
+
+# ============================================================
+# PART 5 — Combine and label results
+# ============================================================
+all_results <- bind_rows(results) %>%
+  mutate(
+    group = case_when(
+      str_detect(outcome, "ath")  ~ "Anti-religionist",
+      str_detect(outcome, "com")  ~ "Communist",
+      str_detect(outcome, "rac")  ~ "Racist",
+      str_detect(outcome, "mil")  ~ "Militarist",
+      str_detect(outcome, "homo") ~ "Homosexual"
+    ),
+    dimension = case_when(
+      str_detect(outcome, "^spk") ~ "Allowing to Speak",
+      str_detect(outcome, "^col") ~ "Allowing to Teach",
+      str_detect(outcome, "^lib") ~ "Allowing Book in Library"
+    ),
+    dimension = factor(dimension, levels = c(
+      "Allowing to Speak",
+      "Allowing to Teach",
+      "Allowing Book in Library")),
+    year = as.numeric(year)
+  ) %>%
+  filter(n >= 30)
+
+table(all_results$dimension)
+
+# ============================================================
+# PART 6 — Shared theme
+# ============================================================
+theme_plots <- theme_minimal() +
+  theme(
+    strip.text.x       = element_text(face = "bold", size = 12),
+    strip.text.y.right = element_blank(),
+    strip.text.y.left  = element_text(face = "bold", size = 12, angle = 0),
+    strip.placement    = "outside",
+    legend.position    = "bottom",
+    legend.title       = element_text(face = "bold", size = 13),
+    legend.text        = element_text(size = 12),
+    legend.key.size    = unit(1.5, "cm"),
+    axis.text.x        = element_text(angle = 45, hjust = 1, size = 10),
+    axis.text.y        = element_text(size = 11),
+    axis.title.x       = element_text(size = 13, face = "bold"),
+    panel.grid.minor   = element_blank(),
+    panel.border       = element_rect(color = "gray40", fill = NA, size = 0.8),
+    plot.title         = element_text(face = "bold", size = 14),
+    plot.subtitle      = element_text(size = 10, color = "gray40"),
+    plot.caption       = element_text(size = 8,  color = "gray40"))
+
+# ============================================================
+# PART 7 — Generate plots
+# ============================================================
+suppressWarnings({
+  
+  # All 5 groups by cohort
+  p_cohort <- ggplot(all_results %>%
+                       mutate(dem_value = factor(dem_value, levels = c(
+                         "Pre-1930", "1930-1944", "1945-1964",
+                         "1965-1979", "1980-1994", "1995+"))),
+                     aes(x = year, y = estimate, color = group)) +
+    geom_line(size = 0.8) + geom_point(size = 1.2) +
+    geom_hline(yintercept = 0.5, linetype = "dashed", color = "gray30", size = 0.7) +
+    facet_grid(dimension ~ dem_value, switch = "y") +
+    scale_color_manual(values = c(
+      "Anti-religionist" = "#2166ac", "Communist" = "#d6604d",
+      "Racist" = "#4dac26", "Militarist" = "#e08214", "Homosexual" = "#762a83")) +
+    scale_y_continuous(limits = c(0.3, 1), breaks = seq(0.4, 1, 0.2)) +
+    scale_x_continuous(breaks = seq(1972, 2024, 10), limits = c(1972, 2024)) +
+    labs(title = "Civil Liberties Tolerance by Birth Cohort",
+         subtitle = "Adjusted for cohort, party, gender, education, race and region",
+         x = "Survey Year", y = NULL, color = "Group",
+         caption = "Data: GSS 1972-2024") +
+    theme_plots
+  ggsave("tolerance_cohort.png", p_cohort, width = 22, height = 10, dpi = 300)
+  
+  # Communist and Racist only by cohort
+  p_cohort_extreme <- ggplot(all_results %>%
+                               filter(group %in% c("Communist", "Racist")) %>%
+                               mutate(dem_value = factor(dem_value, levels = c(
+                                 "Pre-1930", "1930-1944", "1945-1964",
+                                 "1965-1979", "1980-1994", "1995+"))),
+                             aes(x = year, y = estimate, color = group)) +
+    geom_line(size = 0.8) + geom_point(size = 1.2) +
+    geom_hline(yintercept = 0.5, linetype = "dashed", color = "gray30", size = 0.7) +
+    facet_grid(dimension ~ dem_value, switch = "y") +
+    scale_color_manual(values = c("Communist" = "#d6604d", "Racist" = "#4dac26")) +
+    scale_y_continuous(limits = c(0.3, 1), breaks = seq(0.4, 1, 0.2)) +
+    scale_x_continuous(breaks = seq(1972, 2024, 10), limits = c(1972, 2024)) +
+    labs(title = "Tolerance for Extreme Speech by Birth Cohort",
+         subtitle = "Adjusted for cohort, party, gender, education, race and region",
+         x = "Survey Year", y = NULL, color = "Group",
+         caption = "Data: GSS 1972-2024") +
+    theme_plots
+  ggsave("tolerance_cohort_extreme.png", p_cohort_extreme, width = 22, height = 10, dpi = 300)
+  
+})
+
+cat("Cohort plots saved!\n")
